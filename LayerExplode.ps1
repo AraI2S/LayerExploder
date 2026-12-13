@@ -1,11 +1,11 @@
-﻿# LayerExplode v1.1.1
+﻿# LayerExplode v1.1.2
 # Runs on Windows PowerShell 5.1 / Windows 10-11; no external dependencies.
 param(
     [string]$InputDir
 )
 
 $ErrorActionPreference = 'Stop'
-$script:Version = 'v1.1.1'
+$script:Version = 'v1.1.2'
 $script:OutputName = 'Exploded_Layers.png'
 $script:ManifestName = 'Layers.txt'
 $script:CanvasWidth = 3840
@@ -156,7 +156,7 @@ function Edit-Manifest {
     $done = [System.Windows.Forms.Button]::new()
     $font = $null
     try {
-        $form.Text = 'LayerExplode - 编辑 Layers.txt（关闭后继续生成）'
+        $form.Text = 'LayerExplode - 编辑 Layers.txt（关闭后继续）'
         $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
         $form.ClientSize = [System.Drawing.Size]::new(1000, 620)
         $form.MinimumSize = [System.Drawing.Size]::new(680, 430)
@@ -174,7 +174,7 @@ function Edit-Manifest {
 
         $footer.Dock = [System.Windows.Forms.DockStyle]::Bottom
         $footer.Height = 58
-        $hint.Text = '从上到下 = 图层顺序；行首 > = 主图层。关闭窗口自动保存并生成。'
+        $hint.Text = '从上到下 = 图层顺序；行首 > = 主图层。关闭窗口自动保存并继续。'
         $hint.AutoSize = $false
         $hint.Dock = [System.Windows.Forms.DockStyle]::Fill
         $hint.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
@@ -389,69 +389,291 @@ function Get-CoverSourceRect {
     }
 }
 
+function Initialize-TextRenderer {
+    # C# uses only the .NET Framework libraries already used by this script.
+    # A real, local alpha-mask blur avoids a hard outline or a rectangular shadow.
+    if ('LayerExplodeTextV112' -as [type]) { return }
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -ReferencedAssemblies 'System.Drawing.dll' -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
+
+public static class LayerExplodeTextV112 {
+    private static double Sigma(float size) { return Math.Max(0.9, size * 0.036); }
+    private static int Spread(float size) { return Math.Max(1, (int)Math.Round(size * 0.018)); }
+    private static int Radius(float size) { return (int)Math.Ceiling(3.0 * Sigma(size)); }
+    public static int Padding(float size) { return Radius(size) + Spread(size) + 4; }
+
+    public static void Draw(Graphics target, string text, Font font, StringFormat format,
+                            int x, int y, int width, int height) {
+        int pad = Padding(font.Size), w = width + 2 * pad, h = height + 2 * pad;
+        using (Bitmap ink = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+        using (Bitmap halo = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+            // Match the target DPI and use grayscale anti-aliasing, not ClearType.
+            ink.SetResolution(target.DpiX, target.DpiY);
+            halo.SetResolution(target.DpiX, target.DpiY);
+            using (Graphics g = Graphics.FromImage(ink))
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(255,245,247,250))) {
+                g.Clear(Color.Transparent);
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.DrawString(text, font, b, (float)pad, (float)pad, format);
+            }
+            Rectangle rect = new Rectangle(0,0,w,h);
+            byte[] a = new byte[w*h];
+            byte[] row = new byte[w*4];
+            BitmapData data = ink.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try {
+                for (int j=0;j<h;j++) {
+                    Marshal.Copy(IntPtr.Add(data.Scan0,j*data.Stride),row,0,row.Length);
+                    for (int i=0;i<w;i++) a[j*w+i]=row[i*4+3];
+                }
+            } finally { ink.UnlockBits(data); }
+            int spread = Spread(font.Size), r = Radius(font.Size);
+            double sigma = Sigma(font.Size);
+            // Small dilation followed by a normalized separable Gaussian blur.
+            // Dilation strengthens the immediate outside edge, the blur softens it.
+            byte[] d = new byte[a.Length];
+            for (int j=0;j<h;j++) for (int i=0;i<w;i++) {
+                int m=0;
+                for (int k=-spread;k<=spread;k++) {
+                    int z=i+k; if (z>=0 && z<w) m=Math.Max(m,a[j*w+z]);
+                }
+                d[j*w+i]=(byte)m;
+            }
+            for (int j=0;j<h;j++) for (int i=0;i<w;i++) {
+                int m=0;
+                for (int k=-spread;k<=spread;k++) {
+                    int z=j+k; if (z>=0 && z<h) m=Math.Max(m,d[z*w+i]);
+                }
+                a[j*w+i]=(byte)m;
+            }
+            double[] kernel = new double[2*r+1]; double sum=0;
+            for (int k=-r;k<=r;k++) { double v=Math.Exp(-k*k/(2*sigma*sigma)); kernel[k+r]=v; sum+=v; }
+            for (int k=0;k<kernel.Length;k++) kernel[k]/=sum;
+            float[] tmp = new float[a.Length];
+            for (int j=0;j<h;j++) for (int i=0;i<w;i++) {
+                double v=0;
+                for (int k=-r;k<=r;k++) { int z=i+k; if (z>=0 && z<w) v+=a[j*w+z]*kernel[k+r]; }
+                tmp[j*w+i]=(float)v;
+            }
+            data=halo.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try {
+                for (int j=0;j<h;j++) {
+                    for (int i=0;i<w;i++) {
+                        double v=0;
+                        for (int k=-r;k<=r;k++) { int z=j+k; if (z>=0 && z<h) v+=tmp[z*w+i]*kernel[k+r]; }
+                        int q=i*4;
+                        // Straight-alpha BGRA; blackish neutral halo, no opaque background.
+                        row[q]=27; row[q+1]=23; row[q+2]=20;
+                        row[q+3]=(byte)Math.Min(224,Math.Round(v*0.88));
+                    }
+                    Marshal.Copy(row,0,IntPtr.Add(data.Scan0,j*data.Stride),row.Length);
+                }
+            } finally { halo.UnlockBits(data); }
+            target.DrawImageUnscaled(halo,x-pad,y-pad);
+            target.DrawImageUnscaled(ink,x-pad,y-pad);
+        }
+    }
+}
+'@
+}
+
+function Get-BaseGeometry {
+    param([double]$AspectRatio, [int]$Count, [int]$MainIndex)
+    $W = [double]$script:CanvasWidth
+    $H = [double]$script:CanvasHeight
+    $relativeAspect = $AspectRatio / (2.0 / 3.0)
+    $rawUX = 900.0 * $relativeAspect
+    $rawUY = 295.0 * $relativeAspect
+    $rawVX = -1020.0
+    $rawVY = 655.0
+    $fit = [Math]::Min(($W * 0.455) / ($rawUX - $rawVX), ($H * 0.235) / ($rawUY + $rawVY))
+    $sheetHeight = ($rawUY + $rawVY) * $fit
+    $gapUnits = [double]([Math]::Max(0, $Count - 1))
+    if ($MainIndex -lt ($Count - 1)) { $gapUnits += 0.18 }
+    $availableHeight = $H * 0.86
+    $step = if ($gapUnits -gt 0) { [Math]::Min($H * 0.155, ($availableHeight - $sheetHeight) / $gapUnits) } else { 0.0 }
+    $fontSize = if ($Count -gt 1) { [Math]::Min($H * 0.022, [Math]::Max(34.0, $step * 0.22)) } else { $H * 0.022 }
+    return [pscustomobject]@{
+        RawUX=$rawUX; RawUY=$rawUY; RawVX=$rawVX; RawVY=$rawVY; Fit=$fit
+        SheetHeight=$sheetHeight; GapUnits=$gapUnits; AvailableHeight=$availableHeight
+        DefaultStep=[int][Math]::Floor($step); DefaultGap=[int][Math]::Round($W * 0.038)
+        DefaultFont=[int][Math]::Floor($fontSize)
+    }
+}
+
+function New-LabelFont {
+    param([int]$Size)
+    return [System.Drawing.Font]::new('Microsoft YaHei', [single]$Size, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+}
+
+function Get-LabelMetrics {
+    param([object[]]$Layers, [int]$FontSize)
+    $bm = $null; $g = $null; $font = $null; $format = $null
+    try {
+        $bm = [System.Drawing.Bitmap]::new(1, 1, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $g = [System.Drawing.Graphics]::FromImage($bm)
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+        $format = [System.Drawing.StringFormat]::new()
+        $format.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+        $font = New-LabelFont -Size $FontSize
+        $pad = [LayerExplodeTextV112]::Padding([single]$FontSize)
+        $items = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($layer in $Layers) {
+            if ([string]::IsNullOrEmpty($layer.Label)) { $items.Add($null); continue }
+            $m = $g.MeasureString([string]$layer.Label, $font, [System.Drawing.PointF]::new(0, 0), $format)
+            $items.Add([pscustomobject]@{ Width=[int][Math]::Ceiling($m.Width); Height=[int][Math]::Ceiling($m.Height) })
+        }
+        return [pscustomobject]@{ Items=$items.ToArray(); Pad=$pad }
+    }
+    finally {
+        if ($null -ne $format) { $format.Dispose() }
+        if ($null -ne $font) { $font.Dispose() }
+        if ($null -ne $g) { $g.Dispose() }
+        if ($null -ne $bm) { $bm.Dispose() }
+    }
+}
+
+function New-CompositionLayout {
+    param([object[]]$Layers, [int]$MainIndex, $Base, [int]$Step, [int]$TextGap, [int]$FontSize)
+    $W = [double]$script:CanvasWidth; $H = [double]$script:CanvasHeight
+    $count = $Layers.Count
+    # Preserve the previous sheet size unless the requested pitch needs more space.
+    # Never silently compress the requested pitch or the requested font size.
+    $fit = [double]$Base.Fit
+    if ($count -gt 1) {
+        if ($Step -lt 1) { throw [System.ArgumentException]::new('有多张图片时，层间距必须大于 0。') }
+        $heightLeft = $Base.AvailableHeight - $Base.GapUnits * $Step
+        if ($heightLeft -lt $Base.SheetHeight * 0.35) {
+            $maxStep = [int][Math]::Floor(($Base.AvailableHeight - $Base.SheetHeight * 0.35) / $Base.GapUnits)
+            throw [System.ArgumentException]::new("层间距过大，会使图层过小；当前最多可设为 $maxStep px。")
+        }
+        $fit = [Math]::Min($fit, $heightLeft / ($Base.RawUY + $Base.RawVY))
+    }
+    $ux = $Base.RawUX * $fit; $uy = $Base.RawUY * $fit
+    $vx = $Base.RawVX * $fit; $vy = $Base.RawVY * $fit
+    $sheetHeight = $uy + $vy
+    $positions = New-Object 'System.Collections.Generic.List[double]'
+    $positions.Add(0.0)
+    $currentY = 0.0
+    for ($i = 1; $i -lt $count; $i++) {
+        $currentY += $(if (($i - 1) -eq $MainIndex) { $Step * 1.18 } else { $Step })
+        $positions.Add($currentY)
+    }
+    $startY = ($H - $sheetHeight - $currentY) / 2.0
+    $centerX = $W * 0.695
+    $upperLeftX = $centerX - ($ux + $vx) / 2.0
+    $stackLeft = $upperLeftX + $vx
+    $metrics = Get-LabelMetrics -Layers $Layers -FontSize $FontSize
+    $pad = $metrics.Pad
+    # Text gap is the distance from the padded label region to the leftmost sheet edge.
+    $labelRight = [int][Math]::Floor($stackLeft - $TextGap - $pad)
+    $previousBottom = -1.0
+    $labels = New-Object 'System.Collections.Generic.List[object]'
+    for ($i = 0; $i -lt $count; $i++) {
+        $m = $metrics.Items[$i]
+        if ($null -eq $m) { $labels.Add($null); continue }
+        $x = $labelRight - $m.Width
+        $centerY = $startY + $positions[$i] + $sheetHeight * 0.52
+        $y = [int][Math]::Round($centerY - $m.Height / 2.0)
+        if (($x - $pad) -lt ($W * 0.04)) {
+            throw [System.ArgumentException]::new("标签过宽或文字与图层间距过大（$($Layers[$i].Label)）；请减小字号或文字间距。")
+        }
+        if (($y - $pad) -lt 8 -or ($y + $m.Height + $pad) -gt ($H - 8)) {
+            throw [System.ArgumentException]::new('文字超出画布，请减小字号或层间距。')
+        }
+        if (($y - $pad) -lt $previousBottom) {
+            throw [System.ArgumentException]::new('相邻标签将重叠，请增大层间距或减小字号。')
+        }
+        $previousBottom = $y + $m.Height + $pad
+        $labels.Add([pscustomobject]@{ X=$x; Y=$y; Width=$m.Width; Height=$m.Height })
+    }
+    return [pscustomobject]@{
+        UX=$ux; UY=$uy; VX=$vx; VY=$vy; SheetHeight=$sheetHeight; Positions=$positions.ToArray()
+        StartY=$startY; UpperLeftX=$upperLeftX; Labels=$labels.ToArray()
+        Step=$Step; TextGap=$TextGap; FontSize=$FontSize; SheetScale=$fit / $Base.Fit
+    }
+}
+
+function Read-LayoutNumber {
+    param([string]$Name, [int]$Default, [int]$Min, [int]$Max)
+    while ($true) {
+        $raw = Read-Host "$Name（px，$Min-$Max；回车=$Default）"
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $Default }
+        $value = 0
+        if ([int]::TryParse($raw.Trim(), [ref]$value) -and $value -ge $Min -and $value -le $Max) { return $value }
+        Write-Host "请输入 $Min 到 $Max 之间的整数。" -ForegroundColor Yellow
+    }
+}
+
+function Get-CompositionLayout {
+    param([object[]]$Layers, [int]$MainIndex, [double]$AspectRatio)
+    Initialize-TextRenderer
+    $base = Get-BaseGeometry -AspectRatio $AspectRatio -Count $Layers.Count -MainIndex $MainIndex
+    $step = $base.DefaultStep; $gap = $base.DefaultGap; $size = $base.DefaultFont
+    $maxStep = if ($base.GapUnits -gt 0) { [int][Math]::Floor(($base.AvailableHeight - $base.SheetHeight * 0.35) / $base.GapUnits) } else { 0 }
+    if ($Layers.Count -gt 1 -and $maxStep -lt 1) { throw '图层数量太多，无法排入当前画布。' }
+    if ($Layers.Count -gt 1) { $step = [Math]::Max(1, $step) }
+    # Automatic defaults: a uniform font may shrink for very long/dense labels.
+    $layout = $null; $defaultError = ''
+    while ($size -ge 12) {
+        try {
+            $layout = New-CompositionLayout -Layers $Layers -MainIndex $MainIndex -Base $base -Step $step -TextGap $gap -FontSize $size
+            break
+        }
+        catch [System.ArgumentException] { $defaultError = $_.Exception.Message; if ($size -eq 12) { break }; $size = [Math]::Max(12, $size - 2) }
+    }
+    if ($null -eq $layout) { $size = 12; Write-Host "自动排版需要调整：$defaultError" -ForegroundColor Yellow }
+    Write-Host ''
+    Write-Host '排版参数（以 3840×3840 成图像素为单位）' -ForegroundColor Cyan
+    Write-Host ("  图层纵向距离：{0} px（相邻图层同一角点的纵向位移）" -f $step)
+    Write-Host ("  文字与图层距离：{0} px（水平）" -f $gap)
+    Write-Host ("  字号：{0} px" -f $size)
+    if ($null -ne $layout) {
+        $choice = Read-EnterOrSpace -Prompt '回车：使用以上参数    空格：手动调整  '
+        if ($choice -eq 'Enter') { return $layout }
+    }
+    while ($true) {
+        if ($Layers.Count -gt 1) { $step = Read-LayoutNumber -Name '图层纵向距离' -Default ([Math]::Max(1,$step)) -Min 1 -Max $maxStep }
+        else { $step = 0; Write-Host '只有一层，纵向距离不适用。' }
+        $gap = Read-LayoutNumber -Name '文字与图层距离' -Default $gap -Min 0 -Max ([int]($script:CanvasWidth * 0.5))
+        $size = Read-LayoutNumber -Name '字号' -Default $size -Min 12 -Max 320
+        try {
+            $layout = New-CompositionLayout -Layers $Layers -MainIndex $MainIndex -Base $base -Step $step -TextGap $gap -FontSize $size
+            return $layout
+        }
+        catch [System.ArgumentException] { Write-Host ('参数组合无法排版：' + $_.Exception.Message + ' 请重新调整。') -ForegroundColor Yellow }
+    }
+}
+
 function Render-Composition {
     param(
         [object[]]$Layers,
         [int]$MainIndex,
         [double]$AspectRatio,
-        [string]$OutputFolder
+        [string]$OutputFolder,
+        $Layout
     )
     $W = [int]$script:CanvasWidth
     $H = [int]$script:CanvasHeight
     $count = [int]$Layers.Count
-
-    $maxProjectedWidth = [double]$W * 0.455
-    $maxProjectedHeight = [double]$H * 0.235
-    $availableHeight = [double]$H * 0.86
-    $relativeAspect = $AspectRatio / (2.0 / 3.0)
-
-    $rawUX = 900.0 * $relativeAspect
-    $rawUY = 295.0 * $relativeAspect
-    $rawVX = -1020.0
-    $rawVY = 655.0
-    $fit = [Math]::Min($maxProjectedWidth / ($rawUX - $rawVX), $maxProjectedHeight / ($rawUY + $rawVY))
-    $ux = [double]$rawUX * $fit
-    $uy = [double]$rawUY * $fit
-    $vx = [double]$rawVX * $fit
-    $vy = [double]$rawVY * $fit
-    $sheetHeight = $uy + $vy
-
-    $lowerGapUnits = if ($MainIndex -lt $count - 1) { 0.18 } else { 0.0 }
-    $gapUnits = [Math]::Max(0, $count - 1) + $lowerGapUnits
-    if ($gapUnits -gt 0) {
-        $step = [Math]::Min($H * 0.155, ($availableHeight - $sheetHeight) / $gapUnits)
+    $ux = $Layout.UX; $uy = $Layout.UY
+    $vx = $Layout.VX; $vy = $Layout.VY
+    $startY = $Layout.StartY; $upperLeftX = $Layout.UpperLeftX
+    $positions = $Layout.Positions
+    if ($Layout.SheetScale -lt 0.999) {
+        Write-Host ("为容纳指定层间距，单层尺寸自动调整为默认的 {0:P0}。" -f $Layout.SheetScale) -ForegroundColor Cyan
     }
-    else {
-        $step = 0.0
+    if ($count -gt 1 -and $Layout.Step -lt ($H * 0.075)) {
+        Write-Host '提示：当前图层间距较小，交叠区域可能较多。' -ForegroundColor Yellow
     }
-    if ($step -lt ($H * 0.075) -and $count -gt 1) {
-        Write-Host "提示：$count 层较多，图层和标签可能比较密集。" -ForegroundColor Yellow
-    }
-
-    $positions = New-Object 'System.Collections.Generic.List[double]'
-    $positions.Add(0.0)
-    $currentY = 0.0
-    for ($i = 1; $i -lt $count; $i++) {
-        $gap = $step
-        if (($i - 1) -eq $MainIndex) {
-            $gap = $step * 1.18
-        }
-        $currentY += $gap
-        $positions.Add($currentY)
-    }
-    $totalHeight = $sheetHeight + $currentY
-    $startY = ($H - $totalHeight) / 2.0
-
-    $centerX = $W * 0.695
-    $upperLeftX = $centerX - ($ux + $vx) / 2.0
-    $stackLeft = [double]$upperLeftX + $vx
-    $labelRight = [single]($stackLeft - $W * 0.038)
-    $labelLeftLimit = [single]($W * 0.07)
-    $labelMaxWidth = [single]($W * 0.26)
-
     $bitmap = $null
     $graphics = $null
-    $brush = $null
+    $font = $null
     $sheetBrush = $null
     $edgePen = $null
     $topEdgePen = $null
@@ -522,42 +744,20 @@ function Render-Composition {
         }
         Write-Host ''
 
-        $brush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 245, 247, 250))
         $format = [System.Drawing.StringFormat]::new()
         $format.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
-        if ($count -gt 1) {
-            $baseFontSize = [Math]::Min($H * 0.022, [Math]::Max(34.0, $step * 0.22))
-        } else {
-            $baseFontSize = $H * 0.022
-        }
-
+        $font = New-LabelFont -Size $Layout.FontSize
         for ($i = 0; $i -lt $count; $i++) {
-            $label = [string]$Layers[$i].Label
-            if ([string]::IsNullOrEmpty($label)) { continue }
-            $font = $null
-            try {
-                $size = [double]$baseFontSize
-                $measured = $null
-                while ($true) {
-                    if ($null -ne $font) { $font.Dispose() }
-                    $font = [System.Drawing.Font]::new('Microsoft YaHei', [single]$size, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-                    $measured = $graphics.MeasureString($label, $font)
-                    if ($measured.Width -le $labelMaxWidth -or $size -le 26.0) { break }
-                    $size -= 2.0
-                }
-                if ($measured.Width -gt $labelMaxWidth) {
-                    Write-Host "提示：标签过长，可能比较拥挤：$label" -ForegroundColor Yellow
-                }
-                $centerY = $startY + $positions[$i] + $sheetHeight * 0.52
-                $textY = [single]($centerY - $measured.Height / 2.0)
-                $textX = [single]($labelRight - $measured.Width)
-                if ($textX -lt $labelLeftLimit) { $textX = $labelLeftLimit }
-                $graphics.DrawString($label, $font, $brush, $textX, $textY, $format)
+            $placement = $Layout.Labels[$i]
+            if ($null -ne $placement) {
+                [LayerExplodeTextV112]::Draw($graphics, [string]$Layers[$i].Label, $font, $format,
+                    [int]$placement.X, [int]$placement.Y, [int]$placement.Width, [int]$placement.Height)
             }
-            finally {
-                if ($null -ne $font) { $font.Dispose() }
-            }
+            $percent = [int][Math]::Round((($i + 1) * 100.0) / $count)
+            Write-Host -NoNewline ("`r绘制文字及晕影：{0}/{1} ({2}%)  " -f ($i + 1), $count, $percent)
         }
+        Write-Host ''
+        Write-Host '正在保存透明 PNG…'
 
         if ([System.IO.File]::Exists($tempPath)) {
             [System.IO.File]::Delete($tempPath)
@@ -566,7 +766,7 @@ function Render-Composition {
     }
     finally {
         if ($null -ne $format) { $format.Dispose() }
-        if ($null -ne $brush) { $brush.Dispose() }
+        if ($null -ne $font) { $font.Dispose() }
         if ($null -ne $sheetBrush) { $sheetBrush.Dispose() }
         if ($null -ne $edgePen) { $edgePen.Dispose() }
         if ($null -ne $topEdgePen) { $topEdgePen.Dispose() }
@@ -577,6 +777,7 @@ function Render-Composition {
     Move-Item -LiteralPath $tempPath -Destination $finalPath -Force
     Write-Host "生成完成：$finalPath" -ForegroundColor Green
     Write-Host ("画布：{0}×{1} / 透明 PNG / 图层数：{2} / 主图层：{3}" -f $W, $H, $count, $Layers[$MainIndex].FileName)
+    Write-Host ("排版：层间距 {0} px / 文字间距 {1} px / 字号 {2} px" -f $Layout.Step, $Layout.TextGap, $Layout.FontSize)
 }
 
 try {
@@ -612,7 +813,7 @@ try {
     else {
         Show-ManifestPreview -ManifestPath $manifestPath
         Write-Host ''
-        $choice = Read-EnterOrSpace -Prompt '回车：直接按当前清单生成    空格：打开清单编辑  '
+        $choice = Read-EnterOrSpace -Prompt '回车：使用当前清单    空格：打开清单编辑  '
         if ($choice -eq 'Space') {
             Edit-Manifest -ManifestPath $manifestPath
             Show-ManifestPreview -ManifestPath $manifestPath
@@ -625,7 +826,8 @@ try {
     $mainIndex = [int]$parsed.MainIndex
     $baseInfo = Inspect-Layers -Layers $layers -MainIndex $mainIndex
     Write-Host ("读取完成：{0} 层；主图层：{1}（{2}×{3}，作为基准比例）" -f $layers.Count, $baseInfo.BaseFileName, $baseInfo.BaseWidth, $baseInfo.BaseHeight)
-    Render-Composition -Layers $layers -MainIndex $mainIndex -AspectRatio $baseInfo.BaseAspect -OutputFolder $outputFolder
+    $layout = Get-CompositionLayout -Layers $layers -MainIndex $mainIndex -AspectRatio $baseInfo.BaseAspect
+    Render-Composition -Layers $layers -MainIndex $mainIndex -AspectRatio $baseInfo.BaseAspect -OutputFolder $outputFolder -Layout $layout
     exit 0
 }
 catch {
